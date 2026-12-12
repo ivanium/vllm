@@ -55,34 +55,19 @@ _K = TypeVar("_K")
 
 
 @dataclass(frozen=True)
-class ConnectorLoad:
-    connector_index: int
-    load_range: KVLoadRange
-    use_range_api: bool
-
-
-@dataclass(frozen=True)
 class RequestLoadPlan:
-    assignments: tuple[ConnectorLoad, ...]
+    ranges: dict[int, KVLoadRange]
     is_async: bool
-    fallback_index: int
-    load_modes: tuple[bool, ...]
+    use_range_api: bool
     loaded_group_ids: tuple[int, ...] = ()
 
     @property
     def num_tokens(self) -> int:
-        return sum(a.load_range.num_tokens for a in self.assignments)
+        return sum(load_range.num_tokens for load_range in self.ranges.values())
 
     @property
     def connector_indices(self) -> tuple[int, ...]:
-        return tuple(a.connector_index for a in self.assignments)
-
-
-@dataclass
-class PendingLookup:
-    num_computed_tokens: int
-    num_tokens: int
-    matches: dict[int, tuple[int, bool]]
+        return tuple(self.ranges)
 
 
 @dataclass
@@ -268,7 +253,6 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         # load the request from (if any).
         self._requests_to_connector: dict[str, int] = {}
         self._load_plans: dict[str, RequestLoadPlan] = {}
-        self._pending_lookups: dict[str, PendingLookup] = {}
         self._async_load_connectors_to_send: dict[str, tuple[int, ...]] = {}
         self._async_load_progress: dict[str, AsyncLoadProgress] = {}
 
@@ -651,29 +635,30 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         self, request: "Request", end_token: int
     ) -> RequestLoadPlan:
         plan = self._load_plans[request.request_id]
-        start = plan.assignments[0].load_range.start_token
-        if end_token != start + plan.num_tokens:
-            assignments = tuple(
-                replace(
-                    a,
-                    load_range=KVLoadRange(
-                        a.load_range.start_token,
-                        min(a.load_range.end_token, end_token),
-                    ),
+        start = next(iter(plan.ranges.values())).start_token
+        if end_token == start + plan.num_tokens:
+            return plan
+        fallback_index = next(reversed(plan.ranges))
+        if plan.use_range_api:
+            ranges = {
+                i: KVLoadRange(
+                    load_range.start_token,
+                    min(load_range.end_token, end_token),
                 )
-                for a in plan.assignments
-                if a.load_range.num_tokens and a.load_range.start_token < end_token
-            )
-            plan = replace(plan, assignments=assignments)
-            plan = self._assign_windows(request, plan) or self._single_load_plan(
-                request,
-                plan.fallback_index,
-                start,
-                end_token,
-                plan.load_modes,
-                validate_windows=True,
-            )
-        return plan
+                for i, load_range in plan.ranges.items()
+                if load_range.start_token < end_token
+            }
+            resolved = self._assign_windows(request, replace(plan, ranges=ranges))
+            if resolved is not None:
+                return resolved
+        return self._single_load_plan(
+            request,
+            fallback_index,
+            start,
+            end_token,
+            plan.is_async,
+            validate_windows=True,
+        )
 
     def _assign_windows(
         self, request: "Request", plan: RequestLoadPlan
@@ -691,43 +676,32 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
             return None
         if any(
             not full.issubset(
-                self._connectors[a.connector_index].get_loaded_kv_cache_group_ids(
-                    request
-                )
+                self._connectors[i].get_loaded_kv_cache_group_ids(request)
             )
-            or (windows and not a.use_range_api)
-            for a in plan.assignments
+            for i in plan.ranges
         ):
             return None
         if not windows:
             return replace(plan, loaded_group_ids=tuple(sorted(full)))
 
-        end = plan.assignments[0].load_range.start_token + plan.num_tokens
-        assignments = {a.connector_index: a for a in plan.assignments}
-        for i, child in enumerate(self._connectors):
-            if not child.supports_load_range or plan.load_modes[i] != plan.is_async:
-                continue
+        end = next(iter(plan.ranges.values())).start_token + plan.num_tokens
+        ranges = dict(plan.ranges)
+        for i, load_range in plan.ranges.items():
             owned = windows.intersection(
-                child.get_loadable_window_group_ids(request, end)
+                self._connectors[i].get_loadable_window_group_ids(request, end)
             )
             if not owned:
                 continue
-            assignment = assignments.get(
-                i, ConnectorLoad(i, KVLoadRange(end, end), True)
-            )
-            assignments[i] = replace(
-                assignment,
-                load_range=replace(
-                    assignment.load_range,
-                    window_group_ids=tuple(sorted(owned)),
-                    window_end_token=end,
-                ),
+            ranges[i] = replace(
+                load_range,
+                window_group_ids=tuple(sorted(owned)),
+                window_end_token=end,
             )
             windows -= owned
             if not windows:
                 return replace(
                     plan,
-                    assignments=tuple(assignments.values()),
+                    ranges=ranges,
                     loaded_group_ids=tuple(range(len(groups))),
                 )
         return None
@@ -738,7 +712,7 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         index: int,
         start: int,
         end: int,
-        load_modes: tuple[bool, ...],
+        is_async: bool,
         *,
         validate_windows: bool = False,
     ) -> RequestLoadPlan:
@@ -756,10 +730,9 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
                 )
             )
         return RequestLoadPlan(
-            assignments=(ConnectorLoad(index, KVLoadRange(start, end), False),),
-            is_async=load_modes[index],
-            fallback_index=index,
-            load_modes=load_modes,
+            ranges={index: KVLoadRange(start, end)},
+            is_async=is_async,
+            use_range_api=False,
             loaded_group_ids=loaded_groups,
         )
 
@@ -795,78 +768,47 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
 
         req_id = request.request_id
         self._load_plans.pop(req_id, None)
-        lookup = self._pending_lookups.get(req_id)
-        if (
-            lookup is None
-            or lookup.num_computed_tokens != num_computed_tokens
-            or lookup.num_tokens != request.num_tokens
-        ):
-            lookup = PendingLookup(num_computed_tokens, request.num_tokens, {})
-            self._pending_lookups[req_id] = lookup
-        for i, c in enumerate(self._connectors):
-            if i in lookup.matches:
-                continue
-            toks, load_async = c.get_num_new_matched_tokens(
-                request, num_computed_tokens
-            )
-            if toks is not None:
-                lookup.matches[i] = (toks, load_async)
-
-        if len(lookup.matches) != len(self._connectors):
-            for i, c in enumerate(self._connectors):
-                if not c.supports_cross_step_lookup:
-                    lookup.matches.pop(i, None)
+        raw_matches = [
+            c.get_num_new_matched_tokens(request, num_computed_tokens)
+            for c in self._connectors
+        ]
+        if any(toks is None for toks, _ in raw_matches):
             return (None, False)
-        matches = [lookup.matches[i] for i in range(len(self._connectors))]
-        del self._pending_lookups[req_id]
+        matches = [
+            (toks, load_async) for toks, load_async in raw_matches if toks is not None
+        ]
 
         covered = num_computed_tokens
         ranges: dict[int, KVLoadRange] = {}
         for i, ((toks, _), connector) in enumerate(zip(matches, self._connectors)):
             endpoint = num_computed_tokens + toks
-            if endpoint <= covered:
+            if endpoint <= covered or not connector.supports_load_range:
                 continue
+            alignment = self._effective_load_range_alignment(connector)
             if ranges:
-                if not connector.supports_load_range:
-                    continue
-                alignment = self._effective_load_range_alignment(connector)
                 previous_connector = next(reversed(ranges))
-                previous = self._connectors[previous_connector]
-                if previous.supports_load_range:
-                    alignment = lcm(
-                        alignment,
-                        self._effective_load_range_alignment(previous),
-                    )
+                alignment = lcm(
+                    alignment,
+                    self._effective_load_range_alignment(
+                        self._connectors[previous_connector]
+                    ),
+                )
                 if covered % alignment:
                     aligned_covered = covered // alignment * alignment
                     previous_range = ranges[previous_connector]
-                    if (
-                        not previous.supports_load_range
-                        or aligned_covered <= previous_range.start_token
-                    ):
+                    if aligned_covered <= previous_range.start_token:
                         continue
                     ranges[previous_connector] = KVLoadRange(
                         previous_range.start_token,
                         aligned_covered,
                     )
                     covered = aligned_covered
-            elif (
-                connector.supports_load_range
-                and covered % self._effective_load_range_alignment(connector)
-            ):
+            elif covered % alignment:
                 continue
             ranges[i] = KVLoadRange(covered, endpoint)
             covered = endpoint
 
-        if not ranges:
-            return self._select_single_load(request, matches, num_computed_tokens)
-
-        terminal_connector = next(reversed(ranges))
-
-        if len(ranges) == 1 and all(
-            issubclass(g.manager_cls, FullAttentionManager)
-            for g in self._kv_cache_config.kv_cache_groups
-        ):
+        if len(ranges) <= 1:
             return self._select_single_load(request, matches, num_computed_tokens)
 
         async_loads = tuple(i for i in ranges if matches[i][1])
@@ -881,13 +823,9 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
             return self._select_single_load(request, matches, num_computed_tokens)
 
         prefix_plan = RequestLoadPlan(
-            assignments=tuple(
-                ConnectorLoad(i, load_range, self._connectors[i].supports_load_range)
-                for i, load_range in ranges.items()
-            ),
+            ranges=ranges,
             is_async=bool(async_loads),
-            fallback_index=terminal_connector,
-            load_modes=tuple(is_async for _, is_async in matches),
+            use_range_api=True,
         )
         plan = self._assign_windows(request, prefix_plan)
         if plan is None:
@@ -910,7 +848,7 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
                 chosen,
                 num_computed_tokens,
                 num_computed_tokens + toks,
-                tuple(is_async for _, is_async in matches),
+                load_async,
             )
         return (toks, load_async) if toks > 0 else (0, False)
 
@@ -921,12 +859,10 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
     ) -> dict[CacheHitSource, int]:
         if self._range_load and num_external_tokens:
             sources: dict[CacheHitSource, int] = {}
-            for assignment in self._load_plans[request.request_id].assignments:
-                if not assignment.load_range.num_tokens:
-                    continue
-                child = self._connectors[assignment.connector_index]
+            for i, load_range in self._load_plans[request.request_id].ranges.items():
+                child = self._connectors[i]
                 for source, count in child.get_external_cache_hit_sources(
-                    request, assignment.load_range.num_tokens
+                    request, load_range.num_tokens
                 ).items():
                     sources[source] = sources.get(source, 0) + count
             return sources
@@ -942,29 +878,26 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
     ):
         req_id = request.request_id
         if self._range_load:
+            use_range_api = False
+            ranges: dict[int, KVLoadRange] = {}
             if num_external_tokens > 0:
-                start = self._load_plans[req_id].assignments[0].load_range.start_token
+                start = next(iter(self._load_plans[req_id].ranges.values())).start_token
                 plan = self._resolve_plan_for_prefix(
                     request, start + num_external_tokens
                 )
                 self._load_plans[req_id] = plan
                 if plan.is_async:
                     self._async_load_connectors_to_send[req_id] = plan.connector_indices
-                assignments = {a.connector_index: a for a in plan.assignments}
-            else:
-                assignments = {}
+                ranges = plan.ranges
+                use_range_api = plan.use_range_api
             for i, c in enumerate(self._connectors):
-                assignment = assignments.get(i)
-                if assignment is None:
+                load_range = ranges.get(i)
+                if load_range is None:
                     c.update_state_after_alloc(request, blocks, 0)
-                elif assignment.use_range_api:
-                    c.update_state_after_alloc_for_range(
-                        request, blocks, assignment.load_range
-                    )
+                elif use_range_api:
+                    c.update_state_after_alloc_for_range(request, blocks, load_range)
                 else:
-                    c.update_state_after_alloc(
-                        request, blocks, assignment.load_range.num_tokens
-                    )
+                    c.update_state_after_alloc(request, blocks, load_range.num_tokens)
             return
 
         chosen_connector = self._requests_to_connector.get(req_id, -1)
@@ -977,7 +910,6 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
                 c.update_state_after_alloc(request, blocks, 0)
 
     def on_new_request(self, request: "Request") -> None:
-        self._pending_lookups.pop(request.request_id, None)
         for c in self._connectors:
             c.on_new_request(request)
 
@@ -1091,7 +1023,6 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
 
         self._requests_to_connector.pop(request.request_id, None)
         self._load_plans.pop(request.request_id, None)
-        self._pending_lookups.pop(request.request_id, None)
         self._async_load_connectors_to_send.pop(request.request_id, None)
 
         return async_saves > 0, kv_txfer_params
@@ -1262,5 +1193,4 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
 
     def reset_cache(self) -> bool:
         results = [c.reset_cache() is not False for c in self._connectors]
-        self._pending_lookups.clear()
         return all(results)

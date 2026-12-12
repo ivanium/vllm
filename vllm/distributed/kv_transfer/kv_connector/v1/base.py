@@ -86,11 +86,14 @@ CopyBlocksOp = Callable[
 
 @dataclass(frozen=True)
 class KVLoadRange:
-    """Half-open absolute token range assigned to one connector.
+    """Absolute token range `[start_token, end_token)` assigned to one connector.
 
-    A boundary shared by two sources is aligned for both connectors and the
-    scheduler's KV block layout. Only a terminal range may end in a partial
-    scheduler block.
+    Shared boundaries between connectors are aligned to the scheduler block
+    size and both connectors' `load_range_alignment`; only the final range
+    may end mid-block.
+
+    `window_group_ids` lists any SWA groups whose full window at
+    `window_end_token` this connector must also restore.
     """
 
     start_token: int
@@ -627,18 +630,22 @@ class KVConnectorBase_V1(ABC):
     def get_loaded_kv_cache_group_ids_for_prefix(
         self, request: "Request", end_token: int
     ) -> tuple[int, ...]:
-        """Groups restored at the adopted endpoint, before block allocation."""
+        """Return KV cache groups restored if the load ends at `end_token`.
+
+        Called before block allocation when the scheduler may shorten the
+        matched prefix. Defaults to `get_loaded_kv_cache_group_ids(request)`
+        for connectors whose restored groups do not depend on `end_token`.
+        """
         return self.get_loaded_kv_cache_group_ids(request)
 
     def get_loadable_window_group_ids(
         self, request: "Request", end_token: int
     ) -> tuple[int, ...]:
-        """Complete SWA windows available at this endpoint for a range load.
+        """Return SWA groups whose full window can be restored at `end_token`.
 
-        Resolve availability during prefix lookup, including window-only hits.
-        Returning a group commits to restoring its whole window for the same
-        request history, not just the overlap with the assigned prefix range.
-        The default does not opt into independent window loading.
+        Returning a group commits to loading its complete sliding window ending
+        at `end_token`, even if the window extends before this connector's
+        assigned full-attention `start_token`.
         """
         return ()
 
@@ -722,25 +729,16 @@ class KVConnectorBase_V1(ABC):
         pass
 
     @property
-    def supports_cross_step_lookup(self) -> bool:
-        """Whether a completed lookup remains usable after the scheduler step."""
-        return False
-
-    @property
     def supports_load_range(self) -> bool:
-        """Whether this connector accepts an explicitly assigned load range.
-
-        MultiConnector only composes children whose lookup results agree on
-        synchronous versus asynchronous loading; otherwise it uses one child.
-        """
+        """Whether this connector implements `update_state_after_alloc_for_range`."""
         return False
 
     @property
     def load_range_alignment(self) -> int | None:
-        """Additional positive alignment for inter-source boundaries.
+        """Optional token alignment required at range boundaries (e.g. chunk size).
 
-        MultiConnector combines this value with the scheduler block size and
-        the neighboring connector's requirement. `None` adds no constraint.
+        Combined via LCM with the scheduler block size and the neighboring
+        connector's alignment. `None` imposes no constraint beyond block size.
         """
         return None
 
@@ -750,19 +748,25 @@ class KVConnectorBase_V1(ABC):
         blocks: "KVCacheBlocks",
         load_range: KVLoadRange,
     ) -> None:
-        """Load an absolute token range into the request's allocated blocks.
+        """Schedule a partial-prefix load for `load_range`.
 
-        `blocks` is the request's complete allocated block table, not a view
-        sliced to `load_range`. Implementations must locate each KV group's
-        destination blocks from the absolute token offsets. The token range
-        loads full-attention groups only. Restore only the SWA groups named in
-        `window_group_ids`, each with its full window at `window_end_token`.
-        An empty token range can carry a window-only load. Recurrent state is
-        not composable through this API. The scheduler may shorten the lookup's
-        prefix before assigning ranges. A later
-        `update_state_after_alloc(request, blocks, 0)` is allowed and must
-        remain a no-load operation. Load failures follow the
-        `get_block_ids_with_load_errors` contract.
+        Args:
+            request: The request being scheduled.
+            blocks: The request's full allocated block table (not sliced to
+                `load_range`); locate destination blocks from absolute token
+                offsets.
+            load_range: Full-attention token range `[start_token, end_token)` to
+                load, plus any SWA `window_group_ids` to restore in full at
+                `window_end_token`. `end_token` may be shorter than the lookup
+                match.
+
+        Notes:
+            - Write only full-attention groups for `[start_token, end_token)`,
+              and only the named `window_group_ids` for SWA groups.
+            - Recurrent-state groups (e.g. Mamba) are not loaded via this API.
+            - A later `update_state_after_alloc(request, blocks, 0)` must remain
+              a no-op; load errors follow the standard failure reporting APIs.
+
         """
         raise NotImplementedError
 

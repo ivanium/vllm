@@ -359,10 +359,6 @@ class RangeTransport(KVConnectorBase_V1, SupportsHMA):
         self.completions = KVConnectorTransferResults()
 
     @property
-    def supports_cross_step_lookup(self):
-        return self.options.get("stable_lookup", True)
-
-    @property
     def supports_load_range(self):
         return self.options.get("range", True)
 
@@ -375,10 +371,6 @@ class RangeTransport(KVConnectorBase_V1, SupportsHMA):
         endpoint = self.options.get("endpoint", 0)
         if responses := self.options.get("lookup_responses"):
             endpoint = responses[(len(self.lookups) - 1) % len(responses)]
-        if path := self.options.get("lookup_poll_log"):
-            with Path(path).open("a") as log:
-                log.write(request.request_id + "\n")
-            assert len(self.lookups) <= 4, "Completed lookup was repeatedly restarted"
         return (
             None if endpoint is None else max(0, endpoint - num_computed_tokens),
             self.options.get("async", True),
@@ -561,7 +553,7 @@ def _range_connector(options, policy="range_aware", role=KVConnectorRole.SCHEDUL
             [{"endpoint": 64, "range": False}, {"endpoint": 96}],
             0,
             96,
-            [64, KVLoadRange(64, 96)],
+            [0, 96],
         ),
         (
             [{"endpoint": 64}, {"endpoint": 96}],
@@ -578,19 +570,19 @@ def _range_connector(options, policy="range_aware", role=KVConnectorRole.SCHEDUL
         (
             [
                 {"endpoint": 48, "range": False},
-                {"endpoint": 64, "alignment": 64},
+                {"endpoint": 80},
                 {"endpoint": 128},
             ],
             0,
             128,
-            [48, 0, KVLoadRange(48, 128)],
+            [0, KVLoadRange(0, 80), KVLoadRange(80, 128)],
         ),
         ([{"endpoint": 64}, {"endpoint": 96}], 0, 0, [0, 0]),
         (
-            [{"endpoint": 64, "range": False}, {"endpoint": 96}],
+            [{"endpoint": 64}, {"endpoint": 96}],
             32,
             64,
-            [32, KVLoadRange(64, 96)],
+            [KVLoadRange(32, 64), KVLoadRange(64, 96)],
         ),
         (
             [{"endpoint": 60}, {"endpoint": 96}],
@@ -620,10 +612,20 @@ def _range_connector(options, policy="range_aware", role=KVConnectorRole.SCHEDUL
             [0, 64],
         ),
         (
-            [{"endpoint": 64, "range": False}, {"endpoint": 96}, {"endpoint": 128}],
+            [{"endpoint": 64}, {"endpoint": 96}, {"endpoint": 128}],
             0,
             128,
-            [64, KVLoadRange(64, 96), KVLoadRange(96, 128)],
+            [KVLoadRange(0, 64), KVLoadRange(64, 96), KVLoadRange(96, 128)],
+        ),
+        (
+            [
+                {"endpoint": 64},
+                {"endpoint": 96, "range": False},
+                {"endpoint": 128},
+            ],
+            0,
+            128,
+            [KVLoadRange(0, 64), 0, KVLoadRange(64, 128)],
         ),
         (
             [
@@ -633,13 +635,13 @@ def _range_connector(options, policy="range_aware", role=KVConnectorRole.SCHEDUL
             ],
             0,
             128,
-            [64, 0, KVLoadRange(64, 128)],
+            [0, 0, 128],
         ),
         (
-            [{"endpoint": 64, "range": False}, {"endpoint": 70}],
+            [{"endpoint": 64}, {"endpoint": 70}],
             0,
             70,
-            [64, KVLoadRange(64, 70)],
+            [KVLoadRange(0, 64), KVLoadRange(64, 70)],
         ),
         ([{"endpoint": 96}, {"endpoint": 96}], 0, 96, [96, 0]),
         ([{"endpoint": 96}, {"endpoint": 64}], 0, 96, [96, 0]),
@@ -678,10 +680,10 @@ def test_range_assignments(options, local, adopted, expected):
 
 
 @pytest.mark.cpu_test
-def test_step_scoped_match_is_polled_again_before_alloc():
+def test_range_lookup_repolls_all_sources_until_ready():
     connector = _range_connector(
         [
-            {"lookup_responses": [64, 0], "stable_lookup": False},
+            {"lookup_responses": [64, 0]},
             {"lookup_responses": [None, 96]},
         ]
     )
@@ -720,64 +722,6 @@ def test_range_lookup_waits_for_all_sources():
     request = create_request(num_tokens=160)
     assert connector.get_num_new_matched_tokens(request, 0) == (None, False)
     assert [c.lookups for c in connector.sub_connectors] == [[0], [0]]
-
-
-@pytest.mark.parametrize("ready_first", [0, 1])
-@pytest.mark.parametrize("first_hit", [0, 64])
-@pytest.mark.cpu_test
-def test_range_lookup_retains_completed_sources(ready_first, first_hit):
-    """Consume each source's result once, even when polls complete out of phase."""
-    endpoints = [first_hit, 96]
-    connector = _range_connector(
-        [
-            {"lookup_responses": [end, None] if i == ready_first else [None, end]}
-            for i, end in enumerate(endpoints)
-        ]
-    )
-    request = create_request(num_tokens=160)
-    assert connector.get_num_new_matched_tokens(request, 0) == (None, False)
-    assert connector.get_num_new_matched_tokens(request, 0) == (96, True)
-    assert [c.lookups for c in connector.sub_connectors] == [
-        [0] if i == ready_first else [0, 0] for i in range(2)
-    ]
-    connector.update_state_after_alloc(request, KVCacheBlocks(([],)), 96)
-    assert _range_loads(connector) == (
-        [[KVLoadRange(0, 64)], [KVLoadRange(64, 96)]] if first_hit else [[0], [96]]
-    )
-
-
-@pytest.mark.parametrize("change", ["computed", "tokens", "finish", "new", "reset"])
-@pytest.mark.cpu_test
-def test_range_lookup_invalidates_completed_results(change):
-    connector = _range_connector(
-        [
-            {"lookup_responses": [64, None]},
-            {"lookup_responses": [None, 96]},
-        ]
-    )
-    request = create_request(request_id=99124, num_tokens=160)
-    assert connector.get_num_new_matched_tokens(request, 0) == (None, False)
-    local = 0
-    if change == "computed":
-        local = 16
-    elif change == "tokens":
-        request.append_output_token_ids(42)
-    elif change == "finish":
-        connector.request_finished_all_groups(request, ([],))
-    elif change == "new":
-        request = create_request(request_id=99124, num_tokens=160, common_prefix_len=1)
-        connector.on_new_request(request)
-    else:
-        assert connector.reset_cache()
-    assert connector.get_num_new_matched_tokens(request, local) == (None, False)
-    assert connector.get_num_new_matched_tokens(request, local) == (96 - local, True)
-    assert [c.lookups for c in connector.sub_connectors] == [
-        [0, local, local],
-        [0, local],
-    ]
-    # A completed round is not a permanent cache, even for the same request.
-    assert connector.get_num_new_matched_tokens(request, local) == (None, False)
-    assert [len(c.lookups) for c in connector.sub_connectors] == [4, 3]
 
 
 @pytest.mark.cpu_test
@@ -941,14 +885,12 @@ def test_truncation_reselects_window_before_allocation(adopted):
     }
 
 
-@pytest.mark.parametrize("owner", [0, 2, None, "sync_only"])
+@pytest.mark.parametrize("owner", [0, 1, 2, None])
 @pytest.mark.parametrize("kind", ["swa", "bounded"])
 @pytest.mark.cpu_test
-def test_window_owner_is_independent_of_prefix_ranges(owner, kind):
+def test_window_owner_must_participate_in_prefix_ranges(owner, kind):
     options: list[dict[str, Any]] = [{"endpoint": n} for n in (64, 96, 32)]
-    if owner == "sync_only":
-        options[2].update({"async": False, "windows": {"96": [1]}})
-    elif owner is not None:
+    if owner is not None:
         options[owner]["windows"] = {"96": [1]}
         if owner == 0:
             options[1]["windows"] = {"96": [1]}
@@ -959,56 +901,22 @@ def test_window_owner_is_independent_of_prefix_ranges(owner, kind):
     assert connector.get_num_new_matched_tokens(request, 0) == (96, True)
     connector.update_state_after_alloc(request, KVCacheBlocks(([], [])), 96)
     loads = [loads[0] for loads in _range_loads(connector)]
-    if owner is None or owner == "sync_only":
+    if owner in (2, None):
         assert loads == [0, 96, 0]
         assert connector.get_loaded_kv_cache_group_ids(request) == (0,)
     else:
         assert loads[0].start_token == 0 and loads[0].end_token == 64
-        assert loads[1] == KVLoadRange(64, 96)
+        assert loads[1].start_token == 64 and loads[1].end_token == 96
         assert loads[owner].window_group_ids == (1,)
         assert loads[owner].window_end_token == 96
-        if owner == 2:
-            assert loads[2].num_tokens == 0
+        assert loads[1 - owner].window_group_ids == ()
+        assert loads[2] == 0
         assert connector.get_loaded_kv_cache_group_ids(request) == (0, 1)
         metadata = connector.build_connector_meta(SchedulerOutput.make_empty())
-        assert metadata.pending_async_loads == {
-            request.request_id: (0, 1, 2) if owner == 2 else (0, 1)
-        }
+        assert metadata.pending_async_loads == {request.request_id: (0, 1)}
     assert connector.get_external_cache_hit_sources(request, 96) == {
         CacheHitSource.DISK: 96
     }
-
-
-@pytest.mark.parametrize("is_async", [False, True])
-@pytest.mark.cpu_test
-def test_scheduler_uses_window_only_source_without_replay(is_async):
-    config = _range_config(
-        [
-            {"endpoint": 64, "async": is_async},
-            {"endpoint": 128, "async": is_async},
-            {"endpoint": 32, "async": is_async, "windows": {"128": [1]}},
-        ]
-    )
-    scheduler = create_scheduler(
-        config, num_blocks=1000, kv_cache_config=_range_cache("bounded")
-    )
-    request = create_request(num_tokens=160)
-    scheduler.add_request(request)
-    output = scheduler.schedule()
-    if is_async:
-        scheduler.update_from_output(
-            output,
-            create_model_runner_output([], finished_recving={request.request_id}),
-        )
-        output = scheduler.schedule()
-    new = next(r for r in output.scheduled_new_reqs if r.req_id == request.request_id)
-    assert new.num_computed_tokens == 128
-    assert new.replay_start == 0
-    assert output.num_scheduled_tokens[request.request_id] == 32
-    assert isinstance(scheduler.connector, MultiConnector)
-    assert _range_loads(scheduler.connector)[2][0] == KVLoadRange(
-        128, 128, window_group_ids=(1,), window_end_token=128
-    )
 
 
 @pytest.mark.cpu_test
@@ -1210,51 +1118,6 @@ def test_failed_load_model_recomputes(
     assert actual == expected
     for log in logs:
         assert len(log.read_text().splitlines()) == 1
-
-
-@pytest.mark.timeout(240)
-def test_async_lookup_model_makes_progress(vllm_runner, tmp_path, monkeypatch):
-    """Out-of-phase lookup misses must reach real model execution exactly once."""
-    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
-    outputs = []
-    for name, responses in (
-        ("ready", ([0], [0])),
-        ("alternating", ([0, None], [None, 0])),
-    ):
-        logs = [tmp_path / f"{name}-{i}.log" for i in range(2)]
-        transfer = KVTransferConfig(
-            kv_connector="MultiConnector",
-            kv_role="kv_consumer",
-            kv_connector_extra_config={
-                "load_policy": "range_aware",
-                "connectors": [
-                    {
-                        "kv_connector": "RangeTransport",
-                        "kv_connector_module_path": __name__,
-                        "kv_role": "kv_consumer",
-                        "kv_connector_extra_config": {
-                            "lookup_responses": sequence,
-                            "lookup_poll_log": str(log),
-                        },
-                    }
-                    for sequence, log in zip(responses, logs)
-                ],
-            },
-        )
-        with vllm_runner(
-            MODEL_NAME,
-            enforce_eager=True,
-            max_model_len=512,
-            max_num_seqs=1,
-            enable_prefix_caching=False,
-            async_scheduling=False,
-            kv_transfer_config=transfer,
-        ) as model:
-            outputs.append(model.generate_greedy(PROMPTS[:1], max_tokens=8))
-        assert [len(log.read_text().splitlines()) for log in logs] == (
-            [1, 1] if name == "ready" else [1, 2]
-        )
-    assert outputs[0] == outputs[1]
 
 
 @pytest.mark.parametrize("first_source", [0, 1])
@@ -2162,7 +2025,6 @@ def test_multi_connector_overrides_all_base_methods(mc):
         "supports_checkpoint",
         "checkpoint_prepare",
         "checkpoint_restore",
-        "supports_cross_step_lookup",
         "supports_load_range",
         "load_range_alignment",
         "update_state_after_alloc_for_range",
