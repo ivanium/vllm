@@ -50,6 +50,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import (
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl import (
     NixlKVConnectorStats,
 )
+from vllm.inputs import TokensPrompt
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.sched.scheduler import Scheduler
@@ -371,10 +372,6 @@ class RangeTransport(KVConnectorBase_V1, SupportsHMA):
         endpoint = self.options.get("endpoint", 0)
         if responses := self.options.get("lookup_responses"):
             endpoint = responses[(len(self.lookups) - 1) % len(responses)]
-        if path := self.options.get("lookup_poll_log"):
-            with Path(path).open("a") as log:
-                log.write(request.request_id + "\n")
-            assert len(self.lookups) <= 4, "Lookup did not make progress"
         return (
             None if endpoint is None else max(0, endpoint - num_computed_tokens),
             self.options.get("async", True),
@@ -1209,35 +1206,69 @@ def test_failed_load_model_recomputes(
         assert len(log.read_text().splitlines()) == 1
 
 
+class PiecewiseExampleConnector(ExampleConnector):
+    """Store one slice of a prompt's KV using ExampleConnector's file I/O."""
+
+    supports_load_range = True
+
+    def __init__(self, vllm_config, role, kv_cache_config):
+        super().__init__(vllm_config, role, kv_cache_config)
+        start, end = self._kv_transfer_config.kv_connector_extra_config["span"]
+        self.span = KVLoadRange(start, end)
+        self.pending = start > 0
+
+    def get_num_new_matched_tokens(self, request, num_computed_tokens):
+        # The second store completes its lookup one scheduler step later.
+        if self.pending:
+            self.pending = False
+            return None, False
+        matched, _ = super().get_num_new_matched_tokens(request, num_computed_tokens)
+        return min(matched, self.span.end_token - num_computed_tokens), False
+
+    def update_state_after_alloc_for_range(self, request, blocks, load_range):
+        Path(self._storage_path, "assigned").write_text(
+            f"{load_range.start_token}:{load_range.end_token}"
+        )
+        self.span = load_range
+        super().update_state_after_alloc(request, blocks, load_range.num_tokens)
+
+    def build_connector_meta(self, scheduler_output):
+        meta = super().build_connector_meta(scheduler_output)
+        for req in meta.requests:
+            # Keep the full prefix as the key, but transfer only this store's slots.
+            req.slot_mapping = req.slot_mapping[
+                self.span.start_token : self.span.end_token
+            ]
+        return meta
+
+
 @pytest.mark.timeout(240)
 def test_async_lookup_model_makes_progress(vllm_runner, tmp_path, monkeypatch):
-    """Connector-cached misses reach the same model output as immediate misses."""
+    """A delayed miss saves two slices. A delayed hit restores both in a new engine."""
     monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
+    transfer = KVTransferConfig(
+        kv_connector="MultiConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={
+            "load_policy": "range_aware",
+            "connectors": [
+                {
+                    "kv_connector": "PiecewiseExampleConnector",
+                    "kv_connector_module_path": __name__,
+                    "kv_role": "kv_both",
+                    "kv_connector_extra_config": {
+                        "shared_storage_path": str(tmp_path / str(start)),
+                        "span": [start, end],
+                    },
+                }
+                for start, end in [(0, 64), (64, 128)]
+            ],
+        },
+    )
+    # ExampleConnector keys the load by the aligned prefix before the last token.
+    prompt = TokensPrompt(prompt_token_ids=list(range(1000, 1129)))
     outputs = []
-    for name, responses in (
-        ("ready", ([0], [0])),
-        ("staggered", ([0], [None, 0])),
-    ):
-        logs = [tmp_path / f"{name}-{i}.log" for i in range(2)]
-        transfer = KVTransferConfig(
-            kv_connector="MultiConnector",
-            kv_role="kv_consumer",
-            kv_connector_extra_config={
-                "load_policy": "range_aware",
-                "connectors": [
-                    {
-                        "kv_connector": "RangeTransport",
-                        "kv_connector_module_path": __name__,
-                        "kv_role": "kv_consumer",
-                        "kv_connector_extra_config": {
-                            "lookup_responses": sequence,
-                            "lookup_poll_log": str(log),
-                        },
-                    }
-                    for sequence, log in zip(responses, logs)
-                ],
-            },
-        )
+    for cached in (0, 128):
         with vllm_runner(
             MODEL_NAME,
             enforce_eager=True,
@@ -1247,11 +1278,12 @@ def test_async_lookup_model_makes_progress(vllm_runner, tmp_path, monkeypatch):
             async_scheduling=False,
             kv_transfer_config=transfer,
         ) as model:
-            outputs.append(model.generate_greedy(PROMPTS[:1], max_tokens=8))
-        assert [len(log.read_text().splitlines()) for log in logs] == (
-            [1, 1] if name == "ready" else [2, 2]
-        )
+            (result,) = model.llm.generate([prompt], SAMPLING_PARAMS)
+            assert result.num_cached_tokens == cached
+            outputs.append(result.outputs[0].token_ids)
     assert outputs[0] == outputs[1]
+    assert (tmp_path / "0" / "assigned").read_text() == "0:64"
+    assert (tmp_path / "64" / "assigned").read_text() == "64:128"
 
 
 @pytest.mark.parametrize("first_source", [0, 1])
